@@ -716,6 +716,7 @@ with tab3:
             "Codice SINCOM completo:",
             value=sincom_from_tab1 or "",
             placeholder="Esempio: 290.ALD.2.01.000",
+            key="tab3_sincom",
         )
         filtro_opt = st.text_input(
             "Filtra per codice o descrizione (opzionale):",
@@ -1006,8 +1007,9 @@ def build_incompat_map(rules, attrs):
     return inc, unk
 
 
-def verify_order(user_codes, must_rules, inc_rules, must_known, inc_known, attrs):
-    """Motore: ritorna dict con codici finali, aggiunti, rimossi e dettagli."""
+def verify_order(user_codes, must_rules, inc_rules, must_known, inc_known, attrs, base_present=()):
+    """Motore: ritorna dict con codici finali, aggiunti, rimossi e dettagli.
+    base_present = codici già presenti sul veicolo (di serie): soddisfano i must have senza essere aggiunti."""
     inc_map, inc_unknown = build_incompat_map(inc_rules, attrs)
 
     by_code = {}
@@ -1032,7 +1034,7 @@ def verify_order(user_codes, must_rules, inc_rules, must_known, inc_known, attrs
     choices = []                    # (codice, [alternative], suggerita)
     blocked = []                    # (codice mancante, richiesto da, in conflitto con)
     ok_list = []
-    present = set(kept)
+    present = set(kept) | set(base_present)
     queue = list(kept)
     handled = set()
     while queue:
@@ -1158,7 +1160,7 @@ with tab4:
 
             # ---- caratteristiche del veicolo (precompilate dal Configuratore dove possibile)
             ss = st.session_state
-            sinc = globals().get("sincom_from_tab1") or ""
+            sinc = ss.get("tab3_sincom") or globals().get("sincom_from_tab1") or ""
             modello_pre = sinc.split(".")[0] if sinc else ""
             lung_m = _re.search(r"\bL\d\b", str(ss.get("cfg_lunghezza", "")).upper())
             alt_m = _re.search(r"\bH\d\b", str(ss.get("cfg_altezza", "")).upper())
@@ -1198,6 +1200,42 @@ with tab4:
                      "LUNGHEZZA": a_lung.strip() or None, "ALTEZZA": a_alt.strip() or None,
                      "PESO": a_peso.strip() or None, "CLASSE": a_cl}
 
+            # ---- disponibilità OPT dal tabellone (come nel tab 3): l'ordine deve contenere solo OPT "Optional"
+            st.markdown("##### 📊 Disponibilità OPT del veicolo (dal tabellone)")
+            st.caption("L'ordine finale conterrà solo gli OPT selezionabili (**Optional**): quelli di **Serie** "
+                       "(e quelli non disponibili) vengono tolti dalla stringa e mostrati a parte.")
+            _pl = list(TABELLONI.keys())
+            _pl_def = ss.get("tab3_plant") if ss.get("tab3_plant") in _pl else _pl[0]
+            pc1, pc2 = st.columns([1, 2])
+            with pc1:
+                t4_plant = st.radio("Plant / Tabellone", _pl, index=_pl.index(_pl_def), horizontal=True, key="tab4_plant")
+            with pc2:
+                t4_sincom = st.text_input("Codice SINCOM completo:", value=sinc, key=f"t4_sincom_{sinc}",
+                                          placeholder="Esempio: 290.ALD.2.01.000")
+            avail_map, t4_key = None, None
+            if not t4_sincom.strip():
+                st.warning("⚠️ SINCOM non inserito: non posso distinguere OPT di serie e optional, "
+                           "la stringa finale NON sarà filtrata.")
+            else:
+                t4_key, t4_err = normalize_sincom(t4_sincom)
+                _f = TABELLONI[t4_plant]
+                if t4_err:
+                    st.warning(f"⚠️ {t4_err} La stringa finale NON sarà filtrata.")
+                elif not os.path.exists(_f):
+                    st.warning(f"⚠️ File '{_f}' non rilevato nella repository: la stringa finale NON sarà filtrata.")
+                else:
+                    try:
+                        _dft, _ = load_tabellone(_f, os.path.getmtime(_f))
+                        if t4_key in _dft.index:
+                            avail_map = {c: ("" if pd.isna(v) else str(v)) for c, v in _dft.loc[t4_key].items()}
+                            _ns = sum(1 for v in avail_map.values() if v == "S")
+                            st.success(f"SINCOM **{t4_key}** trovato nel tabellone **{t4_plant}** ({_ns} OPT di serie).")
+                        else:
+                            st.warning(f"⚠️ Il SINCOM **{t4_key}** non è nel tabellone **{t4_plant}**: "
+                                       f"la stringa finale NON sarà filtrata (prova a cambiare Plant).")
+                    except Exception as e:
+                        st.warning(f"⚠️ Errore nel caricamento del tabellone: {e}. La stringa finale NON sarà filtrata.")
+
             order_input = st.text_area("Incolla qui la stringa o la lista dei codici OPT dell'ordine:",
                                        height=130, placeholder="Esempio: 129, 901, 070, 213",
                                        key="order_check_area")
@@ -1210,22 +1248,79 @@ with tab4:
                 else:
                     if bad_codes:
                         st.warning("Token ignorati (non sono codici OPT di 3 caratteri): " + ", ".join(bad_codes))
-                    res = verify_order(codes, mh["rules"], ic["rules"], mh["known"], ic["known"], attrs)
-                    final = res["final"]
+                    serie_veicolo = [c for c, v in avail_map.items() if v == "S"] if avail_map else []
+                    res = verify_order(codes, mh["rules"], ic["rules"], mh["known"], ic["known"], attrs,
+                                       base_present=serie_veicolo)
+
+                    # --- filtro disponibilità: nella stringa finale restano solo gli OPT "Optional"
+                    out_list, rm_serie, rm_nd, rm_assenti = [], [], [], []
+                    for c in res["final"]:
+                        if avail_map is None:
+                            out_list.append(c); continue
+                        v = avail_map.get(c)
+                        if v == "O":
+                            out_list.append(c)
+                        elif v == "S":
+                            rm_serie.append(c)
+                        elif v == "ND":
+                            rm_nd.append(c)
+                        else:
+                            rm_assenti.append(c)
+                    added_set = {x[0] for x in res["added"]}
+                    final = out_list
 
                     st.markdown("---")
+                    def _chips(items, bg, fg, strike=False, prefix=""):
+                        sty = "text-decoration:line-through;" if strike else ""
+                        return "".join(
+                            f'<span style="background:{bg};color:{fg};padding:2px 8px;border-radius:6px;{sty}'
+                            f'margin:2px;display:inline-block">{prefix}{c}</span>' for c in items)
+
                     st.markdown(
                         f"""<div class="hero-card" style="border-top: 5px solid #21c35a;">
-                        <span style="letter-spacing: 1px; color: #cbd5e1; font-weight: 500; font-size: 14px;">STRINGA OPT CORRETTA</span>
-                        <div style="font-size: 26px; font-weight: 800; color: #ffffff; margin: 14px 0; letter-spacing: 1px; word-break: break-word;">{', '.join(final) if final else '—'}</div>
+                        <span style="letter-spacing: 1px; color: #cbd5e1; font-weight: 500; font-size: 14px;">STRINGA OPT PER L'ORDINE{' (solo Optional)' if avail_map is not None else ' (NON filtrata)'}</span>
+                        <div style="font-size: 26px; font-weight: 800; color: #ffffff; margin: 14px 0; letter-spacing: 1px; word-break: break-word;">{' '.join(final) if final else '—'}</div>
                         </div>""", unsafe_allow_html=True)
+                    st.text_area("Copia la stringa (codici separati da spazio):", value=" ".join(final), height=80,
+                                 key="order_result_copy")
+
                     st.markdown("**Confronto con l'ordine inserito** — "
                                 "<span style='color:#86efac'>verde = aggiunto (must have)</span>, "
-                                "<span style='color:#fca5a5'>rosso barrato = rimosso (incompatibilità)</span>",
+                                "<span style='color:#fca5a5'>rosso barrato = rimosso (incompatibilità)</span>, "
+                                "<span style='color:#fcd34d'>giallo barrato = rimosso perché di serie</span>, "
+                                "<span style='color:#d1d5db'>grigio barrato = non disponibile / non nel tabellone</span>",
                                 unsafe_allow_html=True)
-                    st.markdown(_hl_string(res), unsafe_allow_html=True)
-                    st.text_area("Copia la stringa corretta:", value=", ".join(final), height=80,
-                                 key="order_result_copy")
+                    removed_inc = {r[0] for r in res["removed"]}
+                    chips = []
+                    for c in res["order"]:
+                        if c in removed_inc:
+                            chips.append(_chips([c], "#7f1d1d", "#fecaca", strike=True))
+                        elif c in rm_serie:
+                            chips.append(_chips([c], "#78350f", "#fde68a", strike=True))
+                        elif c in rm_nd or c in rm_assenti:
+                            chips.append(_chips([c], "#374151", "#d1d5db", strike=True))
+                        else:
+                            chips.append(_chips([c], "#1f2937", "#ffffff"))
+                    chips.append(_chips([c for c in out_list if c in added_set], "#166534", "#bbf7d0", prefix="+ "))
+                    chips.append(_chips([c for c in rm_serie if c in added_set], "#78350f", "#fde68a", strike=True, prefix="+ "))
+                    st.markdown("".join(chips), unsafe_allow_html=True)
+
+                    if avail_map is not None:
+                        if rm_serie:
+                            st.markdown(f"#### 🟡 Rimossi perché di serie sul SINCOM ({len(rm_serie)})")
+                            st.markdown(_chips(rm_serie, "#78350f", "#fde68a"), unsafe_allow_html=True)
+                            st.caption("Non vanno inseriti nell'ordine (altrimenti l'ordine va in errore): " + " ".join(rm_serie))
+                        if rm_nd:
+                            st.markdown(f"#### 🔴 Non disponibili su questo SINCOM — tolti dalla stringa ({len(rm_nd)})")
+                            st.markdown(_chips(rm_nd, "#7f1d1d", "#fecaca"), unsafe_allow_html=True)
+                            for c in rm_nd:
+                                req = [m for m in res["added"] if m[0] == c]
+                                if req:
+                                    st.error(f"**{c}** è richiesto come must have da **{req[0][1]}**, ma non è disponibile: "
+                                             f"**{req[0][1]}** non è ordinabile su questo SINCOM.")
+                        if rm_assenti:
+                            st.markdown(f"#### ⚪ Non presenti nel tabellone — tolti dalla stringa, da verificare a mano ({len(rm_assenti)})")
+                            st.markdown(_chips(rm_assenti, "#374151", "#d1d5db"), unsafe_allow_html=True)
 
                     st.markdown("### 📋 Dettaglio")
                     if res["added"]:
@@ -1257,10 +1352,11 @@ with tab4:
                                 st.markdown(f"- **{x}** e **{y}** potrebbero essere incompatibili se `{r['cond']}`")
                     if res["unknown_codes"]:
                         with st.expander(f"ℹ️ Codici non presenti nei file di regole ({len(res['unknown_codes'])})"):
-                            st.write(", ".join(res["unknown_codes"]))
+                            st.write(" ".join(res["unknown_codes"]))
                     if res["ok"]:
                         with st.expander(f"✔️ Must have già soddisfatti ({len(res['ok'])})"):
-                            st.write(", ".join(res["ok"]))
+                            st.write(" ".join(res["ok"]))
                     if not (res["added"] or res["removed"] or res["choices"] or res["blocked"]
-                            or res["must_warn"] or res["inc_warn"]):
+                            or res["must_warn"] or res["inc_warn"]
+                            or rm_serie or rm_nd or rm_assenti):
                         st.success("Nessuna correzione necessaria.")
